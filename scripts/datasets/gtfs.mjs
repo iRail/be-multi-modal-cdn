@@ -105,9 +105,16 @@ export async function prepareGtfs(directory, network, windowStart, windowEnd) {
   // Scan once to retain calls and discover how far overnight service times extend.
   // Deriving the lookback avoids assuming that all GTFS times are below 24:00 or 48:00.
   let maxSeconds = 0;
+  const invalidTrips = new Map();
   await filterCsv(file('stop_times'), row => {
     if (!feedTrips.has(row.trip_id)) return false;
-    maxSeconds = Math.max(maxSeconds, gtfsSeconds(row.arrival_time), gtfsSeconds(row.departure_time));
+    const arrival = gtfsSeconds(row.arrival_time), departure = gtfsSeconds(row.departure_time);
+    maxSeconds = Math.max(maxSeconds, arrival, departure);
+    if (network.excludeInvalidCalls && row.arrival_time && row.departure_time && departure < arrival) {
+      if (!invalidTrips.has(row.trip_id)) invalidTrips.set(row.trip_id, []);
+      invalidTrips.get(row.trip_id).push({ reason: 'departure before arrival at a call', stopId: row.stop_id,
+        stopSequence: row.stop_sequence, arrivalTime: row.arrival_time, departureTime: row.departure_time });
+    }
     return true;
   });
   const startDate = addDays(localDate(windowStart, network.timeZone), -Math.max(1, Math.ceil(maxSeconds / 86400)));
@@ -116,7 +123,7 @@ export async function prepareGtfs(directory, network, windowStart, windowEnd) {
   for await (const row of csvRows(file('calendar'))) calendar.push(row);
   for await (const row of csvRows(file('calendar_dates'))) exceptions.push(row);
   const active = activeServiceIds(calendar, exceptions, startDate, endDate);
-  const trips = new Map([...feedTrips].filter(([, trip]) => active.has(trip.service_id)));
+  const trips = new Map([...feedTrips].filter(([, trip]) => active.has(trip.service_id) && !invalidTrips.has(trip.trip_id)));
   if (!trips.size) throw new Error('No scheduled trips cover the requested window');
   const usedRoutes = new Set([...trips.values()].map(trip => trip.route_id));
   const routes = new Map([...feedRoutes].filter(([id]) => usedRoutes.has(id)));
@@ -133,6 +140,16 @@ export async function prepareGtfs(directory, network, windowStart, windowEnd) {
     const stop = stops.get(id);
     if (!stop) throw new Error(`Unknown stop: ${id}`);
     if (stop.parent_station) usedStops.add(stop.parent_station);
+  }
+  // Realtime can assign a different platform than the static calls. Keep other
+  // children of served stations so those raw stop IDs can still be resolved.
+  if (network.tripUpdates) {
+    const children = new Map();
+    for (const stop of stops.values()) {
+      if (!children.has(stop.parent_station)) children.set(stop.parent_station, []);
+      children.get(stop.parent_station).push(stop.stop_id);
+    }
+    for (const id of usedStops) for (const child of children.get(id) ?? []) usedStops.add(child);
   }
   const agencyIds = new Set([...routes.values()].map(route => route.agency_id || ''));
   const agencies = [];
@@ -161,5 +178,7 @@ export async function prepareGtfs(directory, network, windowStart, windowEnd) {
   }
   const feedInfo = await readFile(file('feed_info'), 'utf8').catch(() => null);
   return { startDate, endDate, trips: trips.size, routes: routes.size, stops: usedStops.size,
-    maxServiceSeconds: maxSeconds, feedInfo };
+    maxServiceSeconds: maxSeconds, feedInfo,
+    excludedTrips: [...invalidTrips].filter(([id]) => active.has(feedTrips.get(id).service_id)).map(([tripId, calls]) => ({ tripId, calls })),
+    ...(network.tripUpdates ? { tripIds: new Set(trips.keys()), stopIds: usedStops } : {}) };
 }

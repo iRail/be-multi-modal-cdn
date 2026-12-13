@@ -3,9 +3,10 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import bindings from 'gtfs-realtime-bindings';
 import { tableFromIPC } from 'apache-arrow';
 import { strToU8, zipSync } from 'fflate';
-import { buildSite, download, validateRegistry } from '../build.mjs';
+import { buildSite, checkRealtime, download, networkWindow, validateRegistry } from '../build.mjs';
 import { activeServiceIds, extractGtfs, localDate } from '../gtfs.mjs';
 import { readJson, releasePath, validateRelease } from '../release.mjs';
 
@@ -39,7 +40,7 @@ test('registry accepts only public feeds with unique IDs and explicit attributio
   assert.throws(() => validateRegistry(registry([NETWORK, NETWORK])), /duplicate network/);
   assert.throws(() => validateRegistry(registry([{ ...NETWORK, headers: { Authorization: 'key' } }])), /Authenticated/);
   assert.throws(() => validateRegistry(registry([{ ...NETWORK, gtfs: 'https://example.org/live?api_key=secret' }])), /public HTTPS/);
-  assert.throws(() => validateRegistry(registry([{ ...NETWORK, regions: 1 }])), /region count/);
+  assert.throws(() => validateRegistry(registry([{ ...NETWORK, regions: 0 }])), /region count/);
 });
 
 test('service calendars apply removed days and exception-only services', () => {
@@ -203,4 +204,70 @@ test('service-day merging matches a single conversion, including calendar-depend
     reports.push({ connections: rows.sort(), transfers: Array.from(transfers, row => JSON.stringify(row.toJSON())).sort() });
   }
   assert.deepEqual(reports[0], reports[1]);
+});
+
+
+test('international horizons clamp month ends and preserve the local 75-hour window', () => {
+  const now = new Date('2027-01-31T12:34:56Z');
+  assert.equal(networkWindow({ futureMonths: 1 }, now).windowEnd.toISOString(), '2027-02-28T12:34:56.000Z');
+  assert.equal(networkWindow({ futureMonths: 6 }, now).windowEnd.toISOString(), '2027-07-31T12:34:56.000Z');
+  assert.equal(networkWindow({}, now).windowEnd - networkWindow({}, now).windowStart, 75 * 3600000);
+});
+
+function realtimeSnapshot(tripId = 'day') {
+  return bindings.transit_realtime.FeedMessage.encode({ header: { gtfsRealtimeVersion: '2.0', timestamp: Date.parse(NOW) / 1000 },
+    entity: [{ id: 'update', tripUpdate: { trip: { tripId }, stopTimeUpdate: [{ stopSequence: 1, stopTimeProperties: { assignedStopId: 'B:3' } }] } }] }).finish();
+}
+
+test('realtime snapshots must decode and match static identifiers', () => {
+  assert.equal(checkRealtime(realtimeSnapshot(), new Set(['day']), new Set(['B:3'])).matched, 1);
+  assert.throws(() => checkRealtime(realtimeSnapshot('wrong'), new Set(['day']), new Set()), /do not match/);
+  assert.throws(() => checkRealtime(Buffer.from('<html>error</html>'), new Set(), new Set()));
+  const empty = bindings.transit_realtime.FeedMessage.encode({ header: { gtfsRealtimeVersion: '2.0' } }).finish();
+  assert.equal(checkRealtime(empty, new Set(), new Set()).matched, 0);
+});
+
+test('weekly international pages preserve rows and realtime mappings without inventing six-month coverage', { timeout: 60000 }, async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'multimodal-international-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const archives = path.join(directory, 'archives'), realtimeDir = path.join(directory, 'realtime');
+  await mkdir(archives); await mkdir(realtimeDir);
+  const network = { ...NETWORK, id: 'international', sourceId: 'eu.fixture', regions: 1, futureMonths: 6,
+    pageDays: 7, serviceDaysPerBatch: undefined, excludeInvalidCalls: true, tripUpdates: 'https://example.org/live.pb' };
+  await writeFile(path.join(archives, 'international.zip'), fixtureZip(files => {
+    files['trips.txt'] += 'rail-route,daily,bad,Invalid\n';
+    files['stop_times.txt'] += 'bad,10:00:00,09:57:00,A:1,0\nbad,10:20:00,10:20:00,B:2,1\n';
+    files['stops.txt'] += 'B:3,Alternative platform,50.1,4.1,0,station-B\n';
+  }));
+  await writeFile(path.join(realtimeDir, 'international.pb'), realtimeSnapshot());
+  const exports = [];
+  for (const [label, configured] of [['weekly', network], ['original', { ...network, pageDays: undefined }]]) {
+    const out = path.join(directory, label);
+    const result = await buildSite({ registry: registry([configured]), baseUrl: 'https://example.org/project/', now: NOW, archives, realtimeDir,
+      out, work: path.join(directory, `${label}-work`) });
+    const entry = result.networks[0];
+    assert.equal(entry.windowEnd, '2027-05-28T00:00:00.000Z');
+    assert.equal(entry.excludedTrips, 1);
+    assert(Date.parse(entry.coverageEnd) < Date.parse('2027-01-02T00:00:00Z'), 'only the finite source calendar is exported');
+    const networkDirectory = path.join(out, network.id), prefix = '/project/international';
+    const report = await validateRelease(networkDirectory, prefix, { realtimeUrl: network.tripUpdates });
+    assert.equal(report.manifest.realtime[0].tripTemplate, 'https://example.org/id/eu.fixture/trips/{trip_id}');
+    const build = await readJson(path.join(networkDirectory, 'releases', entry.releaseId, 'build.json'));
+    assert.deepEqual(build.excludedTrips.map(trip => trip.tripId), ['bad']);
+    assert.equal(build.realtime.matchedStopReferences, 1, 'alternate static platform is retained for realtime assignments');
+    const rows = [];
+    for (const page of report.manifest.connections.pages) {
+      const table = tableFromIPC(await readFile(releasePath(networkDirectory, page['@id'], prefix)));
+      assert(table.numRows <= 50000);
+      for (const value of table) {
+        const row = value.toJSON();
+        row.departureTimeOffset += page.epochSeconds;
+        row.arrivalTimeOffset += page.epochSeconds;
+        rows.push(JSON.stringify(row));
+      }
+    }
+    exports.push({ rows: rows.sort(), pages: report.pages });
+  }
+  assert.deepEqual(exports[0].rows, exports[1].rows, 'every connection, identifier and absolute time survives repaging');
+  assert(exports[0].pages < exports[1].pages / 5, 'weekly pages reduce small-file downloads');
 });

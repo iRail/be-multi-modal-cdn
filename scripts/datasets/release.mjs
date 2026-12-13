@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { RecordBatch, Schema, Table, tableFromIPC, tableToIPC, vectorFromArray } from 'apache-arrow';
@@ -97,7 +97,7 @@ export async function trimRelease(directory, prefix, windowStart, windowEnd, { c
   return manifest;
 }
 
-export async function validateRelease(directory, prefix, { windowStart, windowEnd } = {}) {
+export async function validateRelease(directory, prefix, { windowStart, windowEnd, realtimeUrl } = {}) {
   const manifest = await readJson(path.join(directory, 'manifest.jsonld'));
   assert(manifest['@type'] === 'Timetable' && manifest.schemaVersion === '2-alpha', 'Unsupported LC manifest');
   assert(/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(manifest.releaseId), 'Invalid release ID');
@@ -165,6 +165,20 @@ export async function validateRelease(directory, prefix, { windowStart, windowEn
     min = Math.min(min, first); max = Math.max(max, last); count += table.numRows;
   }
   assert(manifest.coverageStart === iso(min) && manifest.coverageEnd === iso(max + 1), 'Coverage bounds mismatch');
+  if (manifest.realtime !== undefined) {
+    assert(Array.isArray(manifest.realtime), 'Invalid realtime descriptor');
+    for (const feed of manifest.realtime) {
+      assert(feed['@type'] === 'GtfsRealtimeFeed' && /^https:\/\//.test(feed['@id']), 'Invalid realtime feed URL');
+      for (const [kind, name] of [['trip', 'trips'], ['stop', 'stops'], ['route', 'routes']]) {
+        const template = feed[`${kind}Template`];
+        const placeholder = `{${kind}_id}`;
+        assert(typeof template === 'string' && template.endsWith(placeholder), 'Missing realtime identifier mapping');
+        const base = template.slice(0, -placeholder.length);
+        assert(Array.from(tables[name].getChild('iri')).every(iri => iri.startsWith(base)), 'Realtime identity namespace differs from dictionary');
+      }
+    }
+  }
+  if (realtimeUrl) assert(manifest.realtime?.some(feed => feed['@id'] === realtimeUrl), 'Missing requested realtime feed');
   const immutable = await readJson(path.join(directory, 'releases', manifest.releaseId, 'manifest.jsonld'));
   assert(JSON.stringify(immutable) === JSON.stringify(manifest), 'Discovery differs from immutable manifest');
   return { manifest, connections: count, pages: seenPages.size,
@@ -182,4 +196,64 @@ export async function writeStations(directory, prefix, manifest) {
   const reference = `${prefix}/releases/${manifest.releaseId}/stations.json`;
   await writeJson(releasePath(directory, reference, prefix), { releaseId: manifest.releaseId, stations });
   return reference;
+}
+
+// Sparse international services fit a week in a small page. Keep the 50,000-row
+// limit and the same schema; epochs are UTC Mondays and offsets are rebased.
+export async function repageRelease(directory, prefix, pageDays) {
+  const manifest = await readJson(path.join(directory, 'manifest.jsonld'));
+  const original = manifest.connections.pages;
+  const span = pageDays * 86400, anchor = pageDays === 7 ? 4 * 86400 : 0;
+  const bucket = seconds => Math.floor((seconds - anchor) / span) * span + anchor;
+  const groups = new Map();
+  for (const page of original) {
+    const epoch = bucket(Date.parse(page.minDepartureTime) / 1000);
+    assert(bucket(Date.parse(page.maxDepartureTime) / 1000) === epoch, 'Input page crosses a repaging boundary');
+    const key = `${page.region ?? ''}|${epoch}`;
+    if (!groups.has(key)) groups.set(key, { epoch, region: page.region, pages: [] });
+    groups.get(key).pages.push(page);
+  }
+  const stops = await readArrow(releasePath(directory, manifest.stops, prefix), 'stops', manifest.releaseId);
+  const regions = stops.getChild('regionIri');
+  const pages = [], published = new Set();
+  let groupIndex = 0;
+  for (const group of [...groups.values()].sort((a, b) => a.epoch - b.epoch || String(a.region).localeCompare(String(b.region)))) {
+    let schema;
+    const rows = [];
+    for (const page of group.pages) {
+      const table = await readArrow(releasePath(directory, page['@id'], prefix), 'connections', manifest.releaseId);
+      schema ??= table.schema;
+      for (const value of table) {
+        const row = value.toJSON();
+        row.departureTimeOffset += page.epochSeconds - group.epoch;
+        row.arrivalTimeOffset += page.epochSeconds - group.epoch;
+        assert(row.departureTimeOffset >= 0 && row.arrivalTimeOffset <= 0xffffffff, 'Repaged offset exceeds UInt32');
+        rows.push(row);
+      }
+      assert(rows.length <= 1_000_000, 'Weekly page group is too large; increase spatial regions or use daily pages');
+    }
+    rows.sort((a, b) => a.departureTimeOffset - b.departureTimeOffset || a.tripIdx - b.tripIdx || a.serviceDate - b.serviceDate || a.stopSequence - b.stopSequence);
+    for (let first = 0; first < rows.length; first += 50000) {
+      const chunk = rows.slice(first, first + 50000);
+      const bounds = { minDepartureTime: iso(group.epoch + chunk[0].departureTimeOffset), maxDepartureTime: iso(group.epoch + chunk.at(-1).departureTimeOffset) };
+      let table = new Table(schema, Object.fromEntries(schema.fields.map(field => [field.name, vectorFromArray(chunk.map(row => row[field.name]), field.type)])));
+      table = withMetadata(table, { ...bounds, epochSeconds: String(group.epoch) });
+      const reference = `${prefix}/releases/${manifest.releaseId}/connections/compacted/${groupIndex}/${first / 50000}.arrow`;
+      const file = releasePath(directory, reference, prefix);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, tableToIPC(table, 'file'));
+      published.add(file);
+      const descriptor = { ...group.pages[0], '@id': reference, epochSeconds: group.epoch, ...bounds };
+      if (group.region) descriptor.arrivalRegions = [...new Set(chunk.map(row => regions.get(row.arrivalStopIdx)))].sort();
+      pages.push(descriptor);
+    }
+    groupIndex++;
+  }
+  manifest.connections.pages = pages;
+  await writeJson(path.join(directory, 'manifest.jsonld'), manifest);
+  await writeJson(path.join(directory, 'releases', manifest.releaseId, 'manifest.jsonld'), manifest);
+  for (const page of original) {
+    const file = releasePath(directory, page['@id'], prefix);
+    if (!published.has(file)) await rm(file);
+  }
 }

@@ -2,7 +2,9 @@
   "name": "be-multi-modal-datasets",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.22.3" },
+  "engines": {
+    "node": ">=24.22.3"
+  },
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs"
@@ -11,7 +13,8 @@
     "apache-arrow": "21.2.0",
     "fast-csv": "5.0.7",
     "gtfs2lc": "2.5.0",
-    "unzipper": "0.12.5"
+    "unzipper": "0.12.5",
+    "gtfs-realtime-bindings": "3.0.0"
   },
   "devDependencies": {
     "fflate": "0.8.2"

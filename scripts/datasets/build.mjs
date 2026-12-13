@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFile, cp, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -8,9 +8,10 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import bindings from 'gtfs-realtime-bindings';
 import { Table, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { addDays, extractGtfs, prepareGtfs } from './gtfs.mjs';
-import { readArrow, readJson, releasePath, sha256File, trimRelease, validateRelease, withMetadata, writeJson, writeStations } from './release.mjs';
+import { readArrow, readJson, releasePath, sha256File, trimRelease, repageRelease, validateRelease, withMetadata, writeJson, writeStations } from './release.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -18,7 +19,32 @@ const converter = require('gtfs2lc/package.json');
 const { serviceEpoch } = require('gtfs2lc/lib/arrow/time.js');
 const CONVERTER_CLI = path.join(path.dirname(require.resolve('gtfs2lc/package.json')), 'bin/gtfs2lc.js');
 const USER_AGENT = 'Belgian multimodal datasets (+https://github.com/iRail/be-multi-modal-cdn)';
-const HOURS = 75;
+export function networkWindow(network, requested) {
+  const now = new Date(Math.floor(requested.getTime() / 1000) * 1000);
+  const windowStart = new Date(now.getTime() - 3 * 3600000);
+  let windowEnd = new Date(now.getTime() + 72 * 3600000);
+  if (network.futureMonths) {
+    windowEnd = new Date(now);
+    windowEnd.setUTCDate(1);
+    windowEnd.setUTCMonth(windowEnd.getUTCMonth() + network.futureMonths);
+    const last = new Date(Date.UTC(windowEnd.getUTCFullYear(), windowEnd.getUTCMonth() + 1, 0)).getUTCDate();
+    windowEnd.setUTCDate(Math.min(now.getUTCDate(), last));
+  }
+  return { windowStart, windowEnd };
+}
+
+export function checkRealtime(bytes, tripIds, stopIds) {
+  const feed = bindings.transit_realtime.FeedMessage.decode(bytes);
+  if (!feed.header?.gtfsRealtimeVersion) throw new Error('Invalid GTFS-RT header');
+  const updates = (feed.entity ?? []).filter(entity => entity.tripUpdate).map(entity => entity.tripUpdate);
+  const matched = updates.filter(update => tripIds.has(update.trip?.tripId)).length;
+  if (updates.length && !matched) throw new Error('GTFS-RT trip IDs do not match the retained timetable');
+  const stopReferences = updates.flatMap(update => (update.stopTimeUpdate ?? []).flatMap(stop =>
+    [stop.stopId, stop.stopTimeProperties?.assignedStopId].filter(Boolean)));
+  return { updates: updates.length, matched, timestamp: Number(feed.header.timestamp ?? 0),
+    stopReferences: stopReferences.length, matchedStopReferences: stopReferences.filter(id => stopIds.has(id)).length,
+    note: updates.length ? 'Matching live TripUpdates verified; realtime coverage varies by trip.' : 'No TripUpdates in this snapshot; static identifier matching could not be verified.' };
+}
 
 export function validateRegistry(registry) {
   const ids = new Set(), sources = new Set();
@@ -41,8 +67,12 @@ export function validateRegistry(registry) {
     sources.add(network.sourceId);
     new Intl.DateTimeFormat('en', { timeZone: network.timeZone });
     for (const key of ['gtfs', 'license']) https(network[key]);
-    if (!Number.isInteger(network.regions) || network.regions < 2 || network.regions > 64) throw new Error(`Invalid region count: ${network.id}`);
+    if (!Number.isInteger(network.regions) || network.regions < 1 || network.regions > 64) throw new Error(`Invalid region count: ${network.id}`);
     if (network.serviceDaysPerBatch !== undefined && network.serviceDaysPerBatch !== 1) throw new Error(`Invalid service-day batch size: ${network.id}`);
+    if (network.tripUpdates) https(network.tripUpdates);
+    if (network.excludeInvalidCalls !== undefined && typeof network.excludeInvalidCalls !== 'boolean') throw new Error(`Invalid call exclusion policy: ${network.id}`);
+    if (network.futureMonths !== undefined && (!Number.isInteger(network.futureMonths) || network.futureMonths < 1 || network.futureMonths > 12)) throw new Error(`Invalid future horizon: ${network.id}`);
+    if (network.pageDays !== undefined && ![1, 7].includes(network.pageDays)) throw new Error(`Invalid page span: ${network.id}`);
     if (!network.rights) throw new Error(`Missing attribution: ${network.id}`);
     for (const header of Object.keys(network.headers ?? {})) {
       if (!['digitraffic-user', 'user-agent', 'accept', 'accept-encoding'].includes(header.toLowerCase())) throw new Error(`Authenticated feeds are not supported: ${header}`);
@@ -186,7 +216,7 @@ export async function convertByServiceDay({ gtfs, args, log, workspace, director
 }
 
 async function buildNetwork(network, options) {
-  const { out, work, baseUrl, identityBase, windowStart, windowEnd, archives, connectionIdentityBase } = options;
+  const { out, work, baseUrl, identityBase, windowStart, windowEnd, archives, realtimeDir, connectionIdentityBase } = options;
   const directory = path.join(out, network.id);
   const workspace = path.join(work, network.id);
   const prefix = `${baseUrl.pathname.replace(/\/$/, '')}/${network.id}`;
@@ -197,12 +227,26 @@ async function buildNetwork(network, options) {
   const gtfs = path.join(workspace, 'gtfs');
   await extractGtfs(archive, gtfs);
   const prepared = await prepareGtfs(gtfs, network, windowStart, windowEnd);
+  if (prepared.excludedTrips.length) {
+    console.warn(`${network.id}: excluded ${prepared.excludedTrips.length} trips with invalid call times; details are recorded in build.json`);
+    if (process.env.GITHUB_ACTIONS === 'true') console.log(`::warning::${network.id}: excluded ${prepared.excludedTrips.length} trips with invalid call times; see build.json`);
+  }
   console.log(`${network.id}: converting ${prepared.trips} scheduled trips across ${network.regions} regions`);
   const idBase = identityBase.replace(/\/$/, '');
   const releaseId = `${network.id}-${windowStart.toISOString().replace(/[-:.]/g, '')}-${archiveSha256.slice(0, 12)}`;
   const args = ['--format', 'arrow', '--source-id', network.sourceId, '--id-base', idBase,
     '--release-id', releaseId, '--url-prefix', prefix, '--regions', String(network.regions),
     '--license', network.license, '--rights', network.rights];
+  let realtime;
+  if (network.tripUpdates) {
+    const realtimeFile = realtimeDir ? path.join(realtimeDir, `${network.id}.pb`) : path.join(workspace, 'trip-updates.pb');
+    if (!realtimeDir) await download(network.tripUpdates, realtimeFile, { maxBytes: 32 * 1024 ** 2, timeoutMs: 60000 });
+    realtime = { url: network.tripUpdates, ...checkRealtime(await readFile(realtimeFile), prepared.tripIds, prepared.stopIds) };
+    const templates = Object.fromEntries(['trip', 'stop', 'route'].map(kind => [`${kind}Template`, `${idBase}/${network.sourceId}/${kind}s/{${kind}_id}`]));
+    const descriptor = path.join(workspace, 'realtime.json');
+    await writeJson(descriptor, [{ '@type': 'GtfsRealtimeFeed', '@id': network.tripUpdates, ...templates }]);
+    args.push('--realtime', descriptor);
+  }
   const log = path.join(workspace, 'converter.log');
   if (network.serviceDaysPerBatch === 1) {
     await convertByServiceDay({ gtfs, args, log, workspace, directory, prefix, releaseId, prepared, windowStart, windowEnd, timeZone: network.timeZone });
@@ -211,7 +255,8 @@ async function buildNetwork(network, options) {
       '--output', directory], log);
   }
   const manifest = await trimRelease(directory, prefix, windowStart, windowEnd, { connectionBase: connectionIdentityBase });
-  const report = await validateRelease(directory, prefix, { windowStart, windowEnd });
+  if (network.pageDays) await repageRelease(directory, prefix, network.pageDays);
+  const report = await validateRelease(directory, prefix, { windowStart, windowEnd, realtimeUrl: network.tripUpdates });
   const stations = await writeStations(directory, prefix, manifest);
   const build = {
     network: network.id, generatedAt: new Date().toISOString(), windowStart: windowStart.toISOString(), windowEnd: windowEnd.toISOString(),
@@ -219,6 +264,8 @@ async function buildNetwork(network, options) {
     source: { gtfs: network.gtfs, sha256: archiveSha256, bytes: (await stat(archive)).size, documentation: network.documentation,
       license: network.license, rights: network.rights, feedInfo: prepared.feedInfo },
     serviceDays: { start: prepared.startDate, end: prepared.endDate, maxServiceSeconds: prepared.maxServiceSeconds },
+    excludedTrips: prepared.excludedTrips,
+    realtime, pageDays: network.pageDays ?? null,
     regions: network.regions, serviceDaysPerBatch: network.serviceDaysPerBatch ?? null,
     connectionIdentity: { base: connectionIdentityBase, algorithm: 'SHA-256 truncated to 128 bits, base64url, over the converter connection IRI' },
     counts: Object.fromEntries(['connections', 'pages', 'stops', 'trips', 'routes', 'transfers'].map(key => [key, report[key]])),
@@ -247,8 +294,8 @@ export async function buildSite(options = {}) {
     if (!inside(path.join(ROOT, 'build'), directory) && !inside(os.tmpdir(), directory)) {
       throw new Error('Generated directories must be beneath build/ or the system temporary directory');
     }
-    for (const input of [options.archives].filter(Boolean).map(value => path.resolve(value))) {
-      if (directory === input || inside(directory, input)) throw new Error('Generated directories must not contain input archives');
+    for (const input of [options.archives, options.realtimeDir].filter(Boolean).map(value => path.resolve(value))) {
+      if (directory === input || inside(directory, input)) throw new Error('Generated directories must not contain input archives or realtime snapshots');
     }
   }
   for (const directory of directories) {
@@ -262,8 +309,7 @@ export async function buildSite(options = {}) {
   if (out === work || out === previous || work === previous) throw new Error('Build directories must differ');
   const requested = new Date(options.now ?? Date.now());
   if (!Number.isFinite(requested.getTime())) throw new Error('Invalid build time');
-  const windowStart = new Date(Math.floor(requested.getTime() / 1000) * 1000 - 3 * 3600000);
-  const windowEnd = new Date(windowStart.getTime() + HOURS * 3600000);
+  const { windowStart, windowEnd } = networkWindow({}, requested);
   await rm(out, { recursive: true, force: true });
   await rm(work, { recursive: true, force: true });
   await mkdir(out, { recursive: true }); await mkdir(work, { recursive: true });
@@ -274,7 +320,8 @@ export async function buildSite(options = {}) {
       networks.push({ ...entry, status: 'external', manifest: network.manifest });
       continue;
     }
-    Object.assign(entry, { license: network.license, rights: network.rights });
+    const { windowStart, windowEnd } = networkWindow(network, requested);
+    Object.assign(entry, { license: network.license, rights: network.rights, windowStart: windowStart.toISOString(), windowEnd: windowEnd.toISOString() });
     const directory = path.join(out, network.id);
     const prefix = `${baseUrl.pathname.replace(/\/$/, '')}/${network.id}`;
     const previousDirectory = previous && path.join(previous, network.id);
@@ -292,7 +339,7 @@ export async function buildSite(options = {}) {
       }
       networks.push({ ...entry, status: 'ready', manifest: `${network.id}/manifest.jsonld`,
         stations: result.stations, releaseId: result.manifest.releaseId, coverageStart: result.manifest.coverageStart,
-        coverageEnd: result.manifest.coverageEnd, generatedAt: result.build.generatedAt, counts: result.build.counts });
+        coverageEnd: result.manifest.coverageEnd, generatedAt: result.build.generatedAt, excludedTrips: result.build.excludedTrips.length, counts: result.build.counts });
       console.log(`${network.id}: ${result.build.counts.connections} connections, ${result.build.counts.pages} pages`);
     } catch (error) {
       const message = error.message.slice(0, 5000);
@@ -305,7 +352,7 @@ export async function buildSite(options = {}) {
         networks.push({ ...entry, license: retained.build.source.license, rights: retained.build.source.rights,
           status: 'retained', manifest: `${network.id}/manifest.jsonld`,
           stations: retained.stations, releaseId: retained.report.manifest.releaseId, generatedAt: retained.build.generatedAt,
-          coverageStart: retained.report.manifest.coverageStart, coverageEnd: retained.report.manifest.coverageEnd, counts: retained.build.counts,
+          coverageStart: retained.report.manifest.coverageStart, coverageEnd: retained.report.manifest.coverageEnd, excludedTrips: retained.build.excludedTrips?.length ?? 0, counts: retained.build.counts,
           error: message });
       } else networks.push({ ...entry, status: 'unavailable', error: message });
     }
@@ -326,9 +373,9 @@ export async function buildSite(options = {}) {
     bytes = await sizeOf(out);
   }
   if (bytes > budget) throw new Error(`Pages site exceeds size budget: ${bytes} bytes`);
-  const summary = ['## Belgian multimodal datasets', '', `gtfs2lc ${converter.version}; window ${windowStart.toISOString()} → ${windowEnd.toISOString()}.`, '',
-    '| Network | State | Connections | Coverage end |', '| --- | --- | ---: | --- |',
-    ...networks.map(network => `| ${network.name} | ${network.status} | ${network.counts?.connections ?? '—'} | ${network.coverageEnd ?? (network.status === 'external' ? 'External manifest' : '—')} |`),
+  const summary = ['## Multimodal datasets', '', `gtfs2lc ${converter.version}; default local-transit window ${windowStart.toISOString()} → ${windowEnd.toISOString()}.`, '',
+    '| Network | State | Connections | Excluded trips | Coverage end |', '| --- | --- | ---: | ---: | --- |',
+    ...networks.map(network => `| ${network.name} | ${network.status} | ${network.counts?.connections ?? '—'} | ${network.excludedTrips ?? '—'} | ${network.coverageEnd ?? (network.status === 'external' ? 'External manifest' : '—')} |`),
     '', `Published size: ${(bytes / 1024 ** 2).toFixed(1)} MiB.`,
     ...(failures.length ? ['', 'Feed failures are recorded in `failures.json`; retained releases keep their original coverage and generation time.'] : [])].join('\n') + '\n';
   await writeFile(path.join(work, 'summary.md'), summary);
@@ -337,10 +384,10 @@ export async function buildSite(options = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { values } = parseArgs({ options: Object.fromEntries(['base-url', 'out', 'work', 'previous', 'archives', 'registry', 'now'].map(name => [name, { type: 'string' }])) });
+  const { values } = parseArgs({ options: Object.fromEntries(['base-url', 'out', 'work', 'previous', 'archives', 'realtime-dir', 'registry', 'now'].map(name => [name, { type: 'string' }])) });
   try {
     const result = await buildSite({ baseUrl: values['base-url'], out: values.out, work: values.work, previous: values.previous,
-      archives: values.archives && path.resolve(values.archives),
+      archives: values.archives && path.resolve(values.archives), realtimeDir: values['realtime-dir'] && path.resolve(values['realtime-dir']),
       registry: values.registry ? await readJson(values.registry) : undefined, now: values.now });
     console.log(`Prepared ${(result.bytes / 1024 ** 2).toFixed(1)} MiB for Pages (${result.failures.length} failed feed(s)).`);
     if (process.env.GITHUB_ACTIONS === 'true') {

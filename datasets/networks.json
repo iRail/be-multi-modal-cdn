@@ -37,6 +37,22 @@
       "documentation": "https://gtfs.flatturtle.cloud/tec/",
       "license": "https://data.belgianmobility.io/en/terms.html",
       "rights": "Source: TEC - Open Data. Contains data originally published by TEC, converted to Linked Connections by iRail. Distributed via iRail, BMC and FlatTurtle; dataset update details are in build.json."
+    },
+    {
+      "id": "eurostar",
+      "sourceId": "eu.eurostar",
+      "name": "Eurostar",
+      "country": "BE",
+      "timeZone": "Europe/Brussels",
+      "regions": 1,
+      "futureMonths": 6,
+      "pageDays": 7,
+      "gtfs": "https://integration-storage.dm.eurostar.com/gtfs-prod/gtfs_static_commercial_v2.zip",
+      "tripUpdates": "https://integration-storage.dm.eurostar.com/gtfs-prod/gtfs_rt_v2.bin",
+      "documentation": "https://transport.data.gouv.fr/datasets/eurostar-gtfs-plan-de-transport-et-temps-reel",
+      "license": "https://www.etalab.gouv.fr/licence-ouverte-open-licence/",
+      "rights": "Eurostar / EUROSTAR INTERNATIONAL, Licence Ouverte 2.0. Converted to Linked Connections by iRail. Source archive checksum and retrieval build details are in build.json.",
+      "excludeInvalidCalls": true
     }
   ],
   "connectionIdentityBase": "https://irail.be/lc/c"

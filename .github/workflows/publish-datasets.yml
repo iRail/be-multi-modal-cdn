@@ -1,4 +1,4 @@
-name: Publish Belgian multimodal datasets
+name: Publish multimodal datasets
 
 on:
   schedule:
@@ -75,7 +75,7 @@ jobs:
           path: build/datasets-previous
           key: multimodal-pages-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: multimodal-pages-${{ github.repository_id }}-
-      - name: Convert Belgian transit feeds and validate the Pages artifact
+      - name: Convert transit feeds and validate the Pages artifact
         env:
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: >-
