@@ -1,0 +1,128 @@
+name: Publish Belgian multimodal datasets
+
+on:
+  schedule:
+    # Daily trigger plus an epoch-day gate gives exactly every two days across month boundaries.
+    - cron: '37 8 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - datasets/**
+      - scripts/datasets/**
+      - .github/workflows/publish-datasets.yml
+  pull_request:
+    paths:
+      - datasets/**
+      - scripts/datasets/**
+      - .github/workflows/publish-datasets.yml
+
+permissions:
+  contents: read
+
+# Never let an older publication overwrite a newer one.
+concurrency:
+  group: multimodal-pages-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.cadence.outputs.publish }}
+    steps:
+      - name: Select every second UTC day
+        id: cadence
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != schedule ] || [ $(( $(date -u +%s) / 86400 % 2 )) -eq 0 ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: scripts/datasets/package-lock.json
+      - run: npm ci --prefix scripts/datasets --ignore-scripts
+      - run: npm test --prefix scripts/datasets
+
+  build:
+    needs: check
+    if: github.event_name != 'pull_request' && needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: scripts/datasets/package-lock.json
+      - run: npm ci --prefix scripts/datasets --ignore-scripts
+      - uses: actions/configure-pages@v6
+        id: pages
+      - name: Restore the last successfully deployed site
+        uses: actions/cache/restore@v6
+        with:
+          path: build/datasets-previous
+          key: multimodal-pages-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: multimodal-pages-${{ github.repository_id }}-
+      - name: Convert Belgian transit feeds and validate the Pages artifact
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: >-
+          node scripts/datasets/build.mjs
+          --base-url "$PAGES_URL"
+          --previous build/datasets-previous
+      - name: Preserve converter logs and build summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dataset-build-logs
+          path: |
+            build/datasets-work/*/converter.log
+            build/datasets-work/summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/datasets-site
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy validated datasets
+        uses: actions/deploy-pages@v5
+        id: deployment
+      # Cache only after deployment succeeds. Evicted/missing caches are safe:
+      # failed first-time feeds are unavailable, and a completely failed build cannot deploy.
+      - uses: actions/download-artifact@v8
+        with:
+          name: github-pages
+          path: build/pages-upload
+      - name: Prepare the deployed snapshot for the next run
+        run: |
+          mkdir -p build/datasets-previous
+          tar -xf build/pages-upload/artifact.tar -C build/datasets-previous
+      - uses: actions/cache/save@v6
+        with:
+          path: build/datasets-previous
+          key: multimodal-pages-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}

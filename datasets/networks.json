@@ -1,0 +1,43 @@
+{
+  "identityBase": "https://irail.github.io/be-multi-modal-cdn/id",
+  "networks": [
+    {
+      "id": "delijn",
+      "sourceId": "be.delijn",
+      "name": "De Lijn",
+      "country": "BE",
+      "timeZone": "Europe/Brussels",
+      "regions": 16,
+      "gtfs": "https://gtfs.flatturtle.cloud/delijn/_latest/delijn-gtfs.zip",
+      "documentation": "https://gtfs.flatturtle.cloud/delijn/",
+      "license": "https://data.belgianmobility.io/en/terms.html",
+      "rights": "Source: De Lijn - Open Data. Contains data originally published by De Lijn, converted to Linked Connections by iRail. Distributed via iRail, BMC and FlatTurtle; dataset update details are in build.json.",
+      "serviceDaysPerBatch": 1
+    },
+    {
+      "id": "stib-mivb",
+      "sourceId": "be.stib-mivb",
+      "name": "MIVB/STIB",
+      "country": "BE",
+      "timeZone": "Europe/Brussels",
+      "regions": 4,
+      "gtfs": "https://gtfs.flatturtle.cloud/stib-mivb/_latest/stib-mivb-gtfs.zip",
+      "documentation": "https://gtfs.flatturtle.cloud/stib-mivb/",
+      "license": "https://data.belgianmobility.io/en/terms.html",
+      "rights": "Source: MIVB/STIB - Open Data. Contains data originally published by MIVB/STIB, converted to Linked Connections by iRail. Distributed via iRail, BMC and FlatTurtle; dataset update details are in build.json."
+    },
+    {
+      "id": "tec",
+      "sourceId": "be.tec",
+      "name": "TEC",
+      "country": "BE",
+      "timeZone": "Europe/Brussels",
+      "regions": 8,
+      "gtfs": "https://gtfs.flatturtle.cloud/tec/_latest/tec-gtfs.zip",
+      "documentation": "https://gtfs.flatturtle.cloud/tec/",
+      "license": "https://data.belgianmobility.io/en/terms.html",
+      "rights": "Source: TEC - Open Data. Contains data originally published by TEC, converted to Linked Connections by iRail. Distributed via iRail, BMC and FlatTurtle; dataset update details are in build.json."
+    }
+  ],
+  "connectionIdentityBase": "https://irail.be/lc/c"
+}
